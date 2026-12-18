@@ -23,7 +23,7 @@ export const store = {
 };
 
 export const settings = Object.assign(
-  { clientId: '', clientSecret: '', proxy: '', autoplay: true },
+  { audiusKey: '', jamendoId: '', autoplay: true },
   store.get('settings', {})
 );
 export function saveSettings(patch) {
@@ -97,7 +97,6 @@ export const library = {
   daily: store.get('daily', null),
   likedIds: new Set(),
   localArtUrls: new Map(),
-  api: null,
 
   init() {
     this.likedIds = new Set(this.likes.map((t) => t.id));
@@ -119,23 +118,7 @@ export const library = {
   },
 
   async toggleLike(t) {
-    const was = this.likedIds.has(t.id);
-    this.setLikedLocally(t, !was);
-    if (t.source === 'local' || !this.api) return;
-    try {
-      if (was) await this.api.unlike(t); else await this.api.like(t);
-    } catch (e) {
-      this.setLikedLocally(t, was);
-      throw e;
-    }
-  },
-
-  async syncLikes() {
-    const remote = await this.api.allLikedTracks();
-    this.likes = [...remote, ...this.likes.filter((t) => t.source === 'local')];
-    this.likedIds = new Set(this.likes.map((t) => t.id));
-    store.set('likes', this.likes);
-    bus.emit('likes');
+    this.setLikedLocally(t, !this.likedIds.has(t.id));
   },
 
   // ---- playlists ----
@@ -295,6 +278,24 @@ export const library = {
       bus.emit('local');
     }
     return added.length;
+  },
+
+  /** Saves a downloaded catalogue track (Jamendo, download allowed by the artist) for offline play. */
+  async saveOffline(t, blob) {
+    const id = uid();
+    await idb.set('files', id, blob);
+    const offline = {
+      ...t, id: 'local:' + id, source: 'local', origin: t.id, localKey: id, localArt: null,
+      fileSize: blob.size, stream: null, download: null,
+    };
+    this.localFiles = [offline, ...this.localFiles];
+    store.set('localFiles', this.localFiles);
+    bus.emit('local');
+    return offline;
+  },
+
+  isOffline(t) {
+    return this.localFiles.some((x) => x.origin === t.id);
   },
 
   async deleteLocal(t) {

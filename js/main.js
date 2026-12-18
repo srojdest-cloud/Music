@@ -1,16 +1,14 @@
 // Boot, routing, tabs.
 import { h, icon, bus, toast, put } from './util.js';
 import { library } from './store.js';
-import { api, auth } from './sc.js';
 import { engine } from './reco.js';
 import { player } from './player.js';
 import { initPlayerView } from './playerview.js';
 import {
   HomeView, SearchView, LibraryView, LikesView, HistoryView, TracksView, MixView, MoodView, GenreView,
-  ArtistView, ScPlaylistView, UserPlaylistView, LocalFilesView, TasteView, SettingsView, OnboardingView, CodeView,
+  ArtistView, ScPlaylistView, UserPlaylistView, LocalFilesView, TasteView, SettingsView,
 } from './views.js';
 
-library.api = api;
 player.radioProvider = (t) => engine.radio(t);
 
 const view = document.getElementById('view');
@@ -19,7 +17,6 @@ const scrollPos = new Map();
 let current = null;
 let currentHash = null;
 let activeTab = 'home';
-let loginError = null;
 
 const TABS = [
   { id: 'home', label: 'Главная', icon: 'home' },
@@ -69,14 +66,6 @@ function render() {
   if (currentHash) scrollPos.set(currentHash, window.scrollY);
   current?.cleanup?.();
 
-  if (!auth.configured || !auth.loggedIn) {
-    document.body.classList.add('no-tabs');
-    current = OnboardingView(loginError);
-    put(view, current);
-    currentHash = null;
-    return;
-  }
-  document.body.classList.remove('no-tabs');
   const parts = parseRoute();
   if (TABS.some((t) => t.id === parts[0])) activeTab = parts[0];
   renderTabs();
@@ -87,41 +76,13 @@ function render() {
   window.scrollTo(0, y);
 }
 
-async function handleLoginRedirect() {
-  const q = new URLSearchParams(location.search);
-  const clean = () => history.replaceState(null, '', location.pathname + (location.hash || '#/home'));
-  if (q.get('error')) {
-    loginError = 'SoundCloud отклонил вход: ' + (q.get('error_description') || q.get('error'));
-    clean();
-    return true;
-  }
-  const code = q.get('code');
-  const state = q.get('state');
-  if (!code || !state) return true;
-  if (auth.canComplete(state)) {
-    try {
-      await auth.completeLogin(code, state);
-      toast('Вход выполнен');
-    } catch (e) {
-      loginError = e.message;
-    }
-    clean();
-    return true;
-  }
-  // Opened in a separate browser window that cannot see the app's storage: hand the code over manually.
-  document.body.classList.add('no-tabs');
-  put(view, CodeView(code, state));
-  return false;
-}
-
 async function boot() {
   player.init();
   initPlayerView();
   bus.on('message', (m) => toast(m));
-  bus.on('auth', () => { loginError = null; render(); if (auth.loggedIn) engine.refresh(false); });
   library.loadLocalArt();
-  const proceed = await handleLoginRedirect();
-  if (!proceed) return;
+  // Old links from the login era (?code=…) are not needed any more.
+  if (location.search) history.replaceState(null, '', location.pathname + (location.hash || '#/home'));
   window.addEventListener('hashchange', render);
   if (!location.hash) history.replaceState(null, '', location.pathname + '#/home');
   render();

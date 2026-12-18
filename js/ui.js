@@ -1,7 +1,7 @@
 // Shared UI pieces: artwork, track rows, collection headers, sheets.
 import { h, icon, formatTime, plural, gradient, toast, Genre, bus } from './util.js';
 import { library } from './store.js';
-import { artworkUrl, artistKey, isPlayable } from './sc.js';
+import { artworkUrl, artistKey, isPlayable, sourceName } from './catalog.js';
 import { player } from './player.js';
 import { engine } from './reco.js';
 
@@ -187,13 +187,35 @@ export function trackMenu(t) {
     if (t.source !== 'local') {
       const k = artistKey(t);
       if (k) items.push(action('user', 'К исполнителю', run(() => { player.closeView?.(); nav.go(routes.artist(k, t.artist)); })));
+      if (t.download) {
+        items.push(library.isOffline(t)
+          ? action('download', 'Уже скачан для офлайна', run(() => toast('Трек есть в разделе «Офлайн»')))
+          : action('download', 'Скачать для офлайна', run(() => downloadOffline(t))));
+      }
       if (t.permalink) {
-        items.push(action('external', 'Открыть в SoundCloud', run(() => window.open(t.permalink, '_blank'))));
+        items.push(action('external', 'Открыть на ' + sourceName(t), run(() => window.open(t.permalink, '_blank'))));
         items.push(action('share', 'Поделиться', run(() => share(t))));
       }
     }
     return items;
   });
+}
+
+/** Jamendo lets artists allow downloads: such tracks are saved inside Drift and play offline. */
+export async function downloadOffline(t) {
+  if (!t.download) return;
+  toast('Скачиваю «' + t.title + '»…');
+  try {
+    const r = await fetch(t.download);
+    if (!r.ok) throw new Error(String(r.status));
+    const blob = await r.blob();
+    await library.saveOffline(t, blob);
+    toast('Скачано — трек в разделе «Офлайн»');
+  } catch {
+    // The file server may refuse direct downloads from a web page: give the user the file instead.
+    toast('Открываю файл — сохрани его и импортируй в «Офлайн»');
+    window.open(t.download, '_blank');
+  }
 }
 
 export async function toggleLike(t) {

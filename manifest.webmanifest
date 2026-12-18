@@ -1,7 +1,7 @@
 {
   "name": "Drift",
   "short_name": "Drift",
-  "description": "Музыка SoundCloud, миксы дня, подборки под настроение и тексты песен.",
+  "description": "Музыка Audius и Jamendo, миксы дня, подборки под настроение и тексты песен.",
   "lang": "ru",
   "start_url": "./",
   "scope": "./",

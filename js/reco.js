@@ -1,7 +1,7 @@
 // On-device recommendations: candidates come from SoundCloud's "related" graph of the user's
 // favourite tracks plus genre searches, then get ranked against a taste profile.
 import { library, completion, isSkip } from './store.js';
-import { api, isPlayable, tasteKey } from './sc.js';
+import { catalog, isPlayable, tasteKey, GENRES } from './catalog.js';
 import { Genre, bus, seededRandom, shuffled, today } from './util.js';
 
 // ---------- Taste profile ----------
@@ -74,34 +74,35 @@ export class TasteProfile {
 export const MOODS = [
   { id: 'energy', title: 'Энергия', subtitle: 'Заряд на весь день', icon: 'bolt', hue: 0.04,
     keywords: ['edm', 'dance', 'electro', 'hardstyle', 'drum & bass', 'drum and bass', 'dnb', 'phonk', 'energetic', 'hype', 'bass house', 'big room'],
-    queries: ['energetic', 'phonk', 'drum and bass'], bpm: [120, 180] },
+    queries: ['energetic', 'phonk', 'drum and bass'], bpm: [120, 180], audius: ['Energizing', 'Excited', 'Fiery'], jamendo: ['energetic', 'electronic'] },
   { id: 'calm', title: 'Спокойствие', subtitle: 'Выдохни', icon: 'leaf', hue: 0.38,
     keywords: ['ambient', 'chill', 'lofi', 'lo-fi', 'acoustic', 'piano', 'calm', 'relax', 'downtempo', 'meditation', 'soft'],
-    queries: ['chill', 'lofi', 'ambient'], bpm: [55, 105] },
+    queries: ['chill', 'lofi', 'ambient'], bpm: [55, 105], audius: ['Peaceful', 'Easygoing', 'Tender'], jamendo: ['calm', 'relaxation'] },
   { id: 'sad', title: 'Грусть', subtitle: 'Когда хочется погрустить', icon: 'cloud', hue: 0.6,
     keywords: ['sad', 'melanchol', 'emo', 'slowed', 'heartbreak', 'lonely', 'depress', 'cry', 'grief', 'грусть'],
-    queries: ['sad', 'slowed reverb', 'melancholic'], bpm: null },
+    queries: ['sad', 'slowed reverb', 'melancholic'], bpm: null, audius: ['Melancholic', 'Yearning', 'Sentimental'], jamendo: ['sad', 'melancholic'] },
   { id: 'focus', title: 'Фокус', subtitle: 'Для учёбы и работы', icon: 'brain', hue: 0.52,
     keywords: ['lofi', 'study', 'focus', 'ambient', 'instrumental', 'piano', 'classical', 'minimal', 'deep house', 'beats'],
-    queries: ['lofi study', 'instrumental focus', 'minimal deep house'], bpm: [65, 125] },
+    queries: ['lofi study', 'instrumental focus', 'minimal deep house'], bpm: [65, 125], audius: ['Cool', 'Sophisticated', 'Peaceful'], jamendo: ['ambient', 'instrumental'] },
   { id: 'party', title: 'Вечеринка', subtitle: 'Громче!', icon: 'party', hue: 0.85,
     keywords: ['party', 'dance', 'house', 'pop', 'edm', 'club', 'disco', 'reggaeton', 'funk', 'tech house'],
-    queries: ['party', 'club house', 'dance pop'], bpm: [110, 135] },
+    queries: ['party', 'club house', 'dance pop'], bpm: [110, 135], audius: ['Upbeat', 'Rowdy', 'Excited'], jamendo: ['dance', 'party'] },
   { id: 'romance', title: 'Романтика', subtitle: 'Для двоих', icon: 'heartFill', hue: 0.95,
     keywords: ['love', 'r&b', 'rnb', 'soul', 'romantic', 'slow', 'jazz', 'neo soul', 'любов'],
-    queries: ['love songs', 'r&b', 'neo soul'], bpm: [60, 110] },
+    queries: ['love songs', 'r&b', 'neo soul'], bpm: [60, 110], audius: ['Romantic', 'Sensual', 'Tender'], jamendo: ['love', 'romantic'] },
   { id: 'workout', title: 'Спорт', subtitle: 'Ещё один подход', icon: 'run', hue: 0.0,
     keywords: ['workout', 'gym', 'phonk', 'trap', 'hardstyle', 'rock', 'metal', 'drill', 'hard'],
-    queries: ['workout', 'gym phonk', 'hard trap'], bpm: [125, 180] },
+    queries: ['workout', 'gym phonk', 'hard trap'], bpm: [125, 180], audius: ['Aggressive', 'Empowering', 'Energizing'], jamendo: ['workout', 'energetic'] },
   { id: 'night', title: 'Ночь', subtitle: 'Огни ночного города', icon: 'night', hue: 0.7,
     keywords: ['night', 'dark', 'synthwave', 'darkwave', 'deep', 'techno', 'vaporwave', 'retrowave', 'midnight'],
-    queries: ['night drive', 'synthwave', 'dark techno'], bpm: null },
+    queries: ['night drive', 'synthwave', 'dark techno'], bpm: null, audius: ['Brooding', 'Cool', 'Stirring'], jamendo: ['night', 'chillout'] },
 ];
 
 export function moodMatch(mood, t) {
   const hay = [t.genre || '', ...(t.tags || []), t.title].join(' ').toLowerCase();
   const hits = mood.keywords.filter((k) => hay.includes(k)).length;
   let m = Math.min(1, hits / 2);
+  if (t.mood && mood.audius.includes(t.mood)) m += 0.6;
   if (mood.bpm && t.bpm > 40) m += t.bpm >= mood.bpm[0] && t.bpm <= mood.bpm[1] ? 0.25 : -0.25;
   return Math.max(0, Math.min(1, m));
 }
@@ -141,6 +142,7 @@ export const engine = {
   recommendations: [],
   mixes: [],
   feed: [],
+  playlists: [],
   me: null,
   loading: false,
   error: null,
@@ -168,11 +170,13 @@ export const engine = {
     this.error = null;
     this.emit();
     try {
-      if (!this.me) this.me = await api.me().catch(() => null);
-      try { await library.syncLikes(); } catch (e) { this.error = e.message; }
       this.rebuildProfile();
-      const f = await api.feed().catch(() => null);
-      if (f) this.feed = f.tracks;
+      try {
+        this.feed = await catalog.trending(null, 'week');
+      } catch (e) {
+        this.error = e.message;
+      }
+      if (!this.playlists.length) this.playlists = await catalog.trendingPlaylists().catch(() => []);
 
       const day = today();
       const c = library.daily;
@@ -200,9 +204,9 @@ export const engine = {
 
   seeds(rnd) {
     const likes = library.likes.filter((t) => t.source !== 'local');
-    const out = [...shuffled(likes.slice(0, 15), rnd).slice(0, 5), ...shuffled(likes.slice(15), rnd).slice(0, 2)];
+    const out = [...shuffled(likes.slice(0, 15), rnd).slice(0, 4), ...shuffled(likes.slice(15), rnd).slice(0, 1)];
     const ids = new Set(out.map((t) => t.id));
-    out.push(...shuffled(library.topPlayed(12).filter((t) => t.source !== 'local' && !ids.has(t.id)), rnd).slice(0, 3));
+    out.push(...shuffled(library.topPlayed(12).filter((t) => t.source !== 'local' && !ids.has(t.id)), rnd).slice(0, 2));
     if (!out.length) out.push(...library.recentTracks().filter((t) => t.source !== 'local').slice(0, 5));
     return out;
   },
@@ -210,10 +214,12 @@ export const engine = {
   async buildPool(rnd) {
     const seedTracks = this.seeds(rnd);
     let genres = this.profile.topGenres.slice(0, 3).map(([g]) => g);
-    if (!seedTracks.length && !genres.length) genres = ['electronic', 'hip-hop', 'house', 'pop'];
+    if (!genres.length) genres = ['electronic', 'hip-hop', 'house', 'lofi'];
+    const rows = genres.map((g) => GENRES.find((r) => Genre.normalize(r[1]) === g || r[2] === g.replace(/[^a-z]/g, '')) || ['', '', g]);
     const lists = await Promise.all([
-      ...seedTracks.map((s) => api.related(s, 40).then((p) => p.tracks).catch(() => [])),
-      ...genres.map((g) => api.searchTracks(g, g, 40).then((p) => p.tracks).catch(() => [])),
+      ...seedTracks.map((s) => catalog.related(s, 40).catch(() => [])),
+      ...rows.map((r) => (r[1] ? catalog.trending(r, 'month') : catalog.searchTracks(r[2])).catch(() => [])),
+      catalog.trending(null, 'week').catch(() => []),
     ]);
     const dict = new Map();
     for (const list of lists) for (const t of list) {
@@ -282,7 +288,7 @@ export const engine = {
       const m = moodMatch(mood, t);
       if (m >= 0.5) found.set(t.id, [t, m]);
     }
-    const lists = await Promise.all(mood.queries.map((q) => api.searchTracks(q, null, 40).then((p) => p.tracks).catch(() => [])));
+    const lists = [await catalog.byMood(mood.audius, null, mood.jamendo).catch(() => [])];
     for (const list of lists) for (const t of list) {
       if (!isPlayable(t)) continue;
       const m = Math.max(0.5, moodMatch(mood, t));
@@ -307,7 +313,7 @@ export const engine = {
   async radio(t) {
     const recent = library.recentlyPlayedIds(1);
     if (t.source !== 'local') {
-      const related = await api.related(t, 50).then((p) => p.tracks).catch(() => []);
+      const related = await catalog.related(t, 50).catch(() => []);
       if (related.length) {
         const n = related.length;
         const ranked = related

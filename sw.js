@@ -1,7 +1,7 @@
 // Drift service worker: caches the app shell so the app opens offline.
 // Music from SoundCloud is never cached (SoundCloud API terms forbid offline copies);
 // the user's own imported files live in IndexedDB and work offline anyway.
-const VERSION = 'drift-v1';
+const VERSION = 'drift-v2';
 const SHELL = [
   './',
   'index.html',
@@ -10,7 +10,7 @@ const SHELL = [
   'js/main.js',
   'js/util.js',
   'js/store.js',
-  'js/sc.js',
+  'js/catalog.js',
   'js/lyrics.js',
   'js/reco.js',
   'js/player.js',

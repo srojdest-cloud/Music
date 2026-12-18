@@ -1,6 +1,6 @@
 // Queue-based player on one <audio> element with lock-screen controls (Media Session).
 import { library, idb, settings } from './store.js';
-import { api, isPlayable, artworkUrl } from './sc.js';
+import { catalog, isPlayable, artworkUrl } from './catalog.js';
 import { bus, shuffled } from './util.js';
 
 const HLS_JS = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js';
@@ -266,7 +266,7 @@ export const player = {
     if (c && (c.pending || Date.now() - c.at < URL_TTL)) return;
     this._urls.set(t.id, { pending: true, at: Date.now() });
     try {
-      const info = await api.streamUrl(t);
+      const info = catalog.streamUrl(t);
       this._urls.set(t.id, { ...info, at: Date.now() });
     } catch {
       this._urls.delete(t.id);
@@ -276,7 +276,7 @@ export const player = {
   async resolve(t) {
     const c = this._urls.get(t.id);
     if (c && !c.pending && Date.now() - c.at < URL_TTL) return c;
-    const info = await api.streamUrl(t);
+    const info = catalog.streamUrl(t);
     this._urls.set(t.id, { ...info, at: Date.now() });
     return info;
   },

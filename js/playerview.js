@@ -1,7 +1,7 @@
 // Mini player, full-screen player, karaoke lyrics and queue.
 import { h, icon, formatTime, Genre, bus, toast, put } from './util.js';
 import { library } from './store.js';
-import { artistKey } from './sc.js';
+import { artistKey, sourceName } from './catalog.js';
 import { player } from './player.js';
 import { getLyrics } from './lyrics.js';
 import { art, trackArt, nav, routes, toggleLike, startRadio, addToPlaylistSheet, sleepSheet, openSheet } from './ui.js';
@@ -139,7 +139,7 @@ function renderPlayer() {
         h('div', { class: 'meta' },
           h('div', { class: 't' }, t.title),
           h('div', { class: 'a', onclick: () => { const k = artistKey(t); if (k) { closePlayer(); nav.go(routes.artist(k, t.artist)); } } }, t.artist),
-          t.permalink ? h('a', { class: 'sc', href: t.permalink, target: '_blank', rel: 'noopener' }, 'на SoundCloud ↗') : null),
+          t.permalink ? h('a', { class: 'sc', href: t.permalink, target: '_blank', rel: 'noopener' }, 'на ' + sourceName(t) + ' ↗') : null),
         likeBtn()));
   } else {
     const compact = h('div', { class: 'compact' },
@@ -196,7 +196,7 @@ function playerMenu(t) {
         if (navigator.share) { try { await navigator.share({ title: t.title, url: t.permalink }); } catch { /* ignore */ } }
         else { try { await navigator.clipboard.writeText(t.permalink); toast('Ссылка скопирована'); } catch { /* ignore */ } }
       }) }, icon('share'), 'Поделиться'));
-      items.push(h('button', { class: 'action', onclick: run(() => window.open(t.permalink, '_blank')) }, icon('external'), 'Открыть в SoundCloud'));
+      items.push(h('button', { class: 'action', onclick: run(() => window.open(t.permalink, '_blank')) }, icon('external'), 'Открыть на ' + sourceName(t)));
     }
     return items;
   });

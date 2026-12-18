@@ -1,7 +1,7 @@
 // Screens. Each view returns a DOM element; async data fills in place.
-import { h, icon, plural, gradient, toast, Genre, bus, copyText, formatTime, put } from './util.js';
+import { h, icon, plural, gradient, toast, Genre, bus, put } from './util.js';
 import { library, settings, saveSettings } from './store.js';
-import { api, auth } from './sc.js';
+import { catalog, GENRES, jamendoEnabled } from './catalog.js';
 import { engine, MOODS } from './reco.js';
 import { player } from './player.js';
 import { clearLyricsCache } from './lyrics.js';
@@ -10,15 +10,10 @@ import {
   sectionHead, banner, loading, promptSheet, confirmSheet, sleepSheet,
 } from './ui.js';
 
-export const GENRES = [
-  ['Hip-hop', 'hip-hop'], ['Электроника', 'electronic'], ['House', 'house'], ['Techno', 'techno'],
-  ['Drum & Bass', 'drum & bass'], ['Lo-fi', 'lofi'], ['Pop', 'pop'], ['R&B', 'r&b'],
-  ['Rock', 'rock'], ['Indie', 'indie'], ['Phonk', 'phonk'], ['Ambient', 'ambient'],
-  ['Trap', 'trap'], ['Deep House', 'deep house'], ['Dubstep', 'dubstep'], ['Jazz', 'jazz'],
-  ['Soul', 'soul'], ['Classical', 'classical'], ['Metal', 'metal'], ['Reggaeton', 'reggaeton'],
-];
+export { GENRES };
 
 const dateSuffix = () => new Date().toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' });
+export const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 
 function savePlaylistAction(name, tracks) {
   return () => {
@@ -27,33 +22,21 @@ function savePlaylistAction(name, tracks) {
   };
 }
 
-/** Appends "load more" behaviour to a track list when the user scrolls near its end. */
-function infiniteTracks(container, state, source) {
-  const render = () => {
-    put(container, trackList(state.tracks, source));
-    if (state.next) {
-      const sentinel = h('div', { style: { height: '1px' } });
-      container.append(sentinel);
-      const io = new IntersectionObserver(async (entries) => {
-        if (!entries[0].isIntersecting || state.busy || !state.next) return;
-        state.busy = true;
-        io.disconnect();
-        container.append(loading());
-        try {
-          const page = await api.nextTracks(state.next);
-          const known = new Set(state.tracks.map((t) => t.id));
-          state.tracks = [...state.tracks, ...page.tracks.filter((t) => !known.has(t.id))];
-          state.next = page.tracks.length ? page.next : null;
-        } catch {
-          state.next = null;
-        }
-        state.busy = false;
-        render();
-      }, { rootMargin: '600px' });
-      io.observe(sentinel);
-    }
-  };
-  render();
+/** Fills a container with a track list loaded asynchronously. */
+function asyncTracks(container, promise, source, onLoaded) {
+  put(container, loading());
+  promise.then((tracks) => {
+    onLoaded?.(tracks);
+    put(container, tracks.length ? trackList(tracks, source) : h('div', { class: 'empty' }, 'Ничего не найдено'));
+  }).catch((e) => put(container, banner(e.message)));
+}
+
+function playlistRow(p) {
+  return h('button', { class: 'list-row', onclick: () => nav.go(routes.scPlaylist(p.key, p.name)) },
+    art(p.artwork, 56),
+    h('div', { class: 'meta' }, h('div', { class: 't' }, p.name),
+      h('div', { class: 's' }, [p.userName, p.trackCount != null ? plural(p.trackCount, 'трек', 'трека', 'треков') : null].filter(Boolean).join(' · '))),
+    icon('chev', 'chev'));
 }
 
 // ---------- Home ----------
@@ -62,18 +45,20 @@ export function HomeView() {
   const root = h('div');
   const greet = () => {
     const hr = new Date().getHours();
-    return hr >= 5 && hr < 12 ? 'Доброе утро' : hr < 18 && hr >= 12 ? 'Добрый день' : hr >= 18 && hr < 23 ? 'Добрый вечер' : 'Доброй ночи';
+    return hr >= 5 && hr < 12 ? 'Доброе утро' : hr >= 12 && hr < 18 ? 'Добрый день' : hr >= 18 && hr < 23 ? 'Добрый вечер' : 'Доброй ночи';
   };
 
   const render = () => {
     const recent = library.recentTracks();
-    put(root, 
+    put(root,
       largeTitle('Главная', [
         h('button', { class: 'icon-btn', 'aria-label': 'Обновить', onclick: () => engine.refresh(true) }, engine.loading ? h('div', { class: 'spinner', style: { width: '20px', height: '20px' } }) : icon('repeat')),
         h('button', { class: 'icon-btn', 'aria-label': 'Настройки', onclick: () => nav.go('#/settings') }, icon('gear')),
       ]),
-      h('div', { class: 'subtitle' }, greet() + (engine.me ? ', ' + engine.me.name : '') + ' · подборки обновляются каждый день'),
+      h('div', { class: 'subtitle' }, greet() + ' · подборки обновляются каждый день'),
       engine.error ? banner(engine.error) : null,
+      !isStandalone() ? h('div', { class: 'banner', style: { background: 'rgba(125,92,255,.14)' } }, icon('download'),
+        h('span', null, 'Установи Drift как приложение: в Safari «Поделиться» → «На экран „Домой“».')) : null,
 
       h('div', { class: 'section' }, sectionHead('Миксы дня'),
         engine.mixes.length
@@ -82,7 +67,10 @@ export function HomeView() {
                 mosaic(m.tracks, m.hue, m.icon, 168, 16), h('div', { class: 'shade' }),
                 h('div', { class: 'label' }, icon(m.icon), h('span', null, m.title))),
               h('div', { class: 'sub' }, m.subtitle))))
-          : engine.loading ? loading('Анализирую твой вкус…') : h('div', { class: 'hint' }, 'Лайкай треки — и здесь появятся персональные миксы.')),
+          : engine.loading ? loading('Собираю подборки…') : h('div', { class: 'hint' }, 'Не получилось загрузить миксы — нажми ↻ сверху.')),
+
+      library.likes.length < 5 ? h('div', { class: 'hint', style: { marginTop: '10px' } },
+        'Ставь ♡ трекам, которые нравятся: чем больше лайков, тем точнее миксы и рекомендации.') : null,
 
       h('div', { class: 'section' }, sectionHead('Под настроение'),
         h('div', { class: 'grid2rows' }, MOODS.map((m) => h('button', { class: 'mood-card', style: { background: gradient(m.hue) }, onclick: () => nav.go(routes.mood(m.id)) },
@@ -98,20 +86,25 @@ export function HomeView() {
           art(trackArt(t, true), 136, 12), h('div', { class: 't' }, t.title), h('div', { class: 'a' }, t.artist))))) : null,
 
       engine.feed.length ? h('div', { class: 'section' },
-        sectionHead('Новое от подписок', () => nav.openTracks('Подписки', engine.feed)),
-        h('div', { class: 'rows' }, engine.feed.slice(0, 6).map((t, i) => trackRow(t, () => player.play(engine.feed, i, 'Подписки'))))) : null,
+        sectionHead('В тренде за неделю', () => nav.openTracks('В тренде', engine.feed)),
+        h('div', { class: 'rows' }, engine.feed.slice(0, 6).map((t, i) => trackRow(t, () => player.play(engine.feed, i, 'В тренде'))))) : null,
+
+      engine.playlists.length ? h('div', { class: 'section' },
+        sectionHead('Популярные плейлисты'),
+        h('div', { class: 'hscroll' }, engine.playlists.slice(0, 12).map((p) => h('button', { class: 'tile', onclick: () => nav.go(routes.scPlaylist(p.key, p.name)) },
+          art(p.artwork, 136, 12), h('div', { class: 't' }, p.name), h('div', { class: 'a' }, p.userName))))) : null,
     );
   };
   render();
-  const off = bus.on('engine', render);
-  root.cleanup = off;
-  if ((!engine.mixes.length && !engine.recommendations.length) || !engine.me) engine.refresh(false);
+  root.cleanup = bus.on('engine', render);
+  if (!engine.mixes.length && !engine.recommendations.length && !engine.loading) engine.refresh(false);
+  else if (!engine.feed.length && !engine.loading) engine.refresh(false);
   return root;
 }
 
 // ---------- Search ----------
 
-const searchState = { text: '', scope: 0, tracks: [], next: null, users: [], playlists: [] };
+const searchState = { text: '', scope: 0, tracks: [], users: [], playlists: [] };
 
 export function SearchView() {
   const root = h('div');
@@ -123,36 +116,31 @@ export function SearchView() {
   const clear = h('button', { class: 'icon-btn small muted clear', 'aria-label': 'Очистить', onclick: () => { input.value = ''; searchState.text = ''; renderResults(); input.focus(); } }, icon('close'));
 
   const seg = h('div', { class: 'segmented' });
-  const renderSeg = () => put(seg, ...['Треки', 'Исполнители', 'Плейлисты'].map((l, i) =>
+  const renderSeg = () => put(seg, ['Треки', 'Исполнители', 'Плейлисты'].map((l, i) =>
     h('button', { class: searchState.scope === i ? 'on' : '', onclick: () => { searchState.scope = i; renderSeg(); run(); } }, l)));
 
   const renderResults = () => {
     clear.style.display = searchState.text ? '' : 'none';
     if (!searchState.text.trim()) {
       seg.style.display = 'none';
-      put(results, 
+      put(results,
         h('div', { class: 'section', style: { marginTop: '18px' } }, sectionHead('Жанры'),
-          h('div', { class: 'genre-grid' }, GENRES.map(([title, q]) =>
-            h('button', { class: 'genre-card', style: { background: gradient(Genre.hue(q)) }, onclick: () => nav.go(routes.genre(q)) }, h('span', null, title))))));
+          h('div', { class: 'genre-grid' }, GENRES.map(([title, ag]) =>
+            h('button', { class: 'genre-card', style: { background: gradient(Genre.hue(ag)) }, onclick: () => nav.go(routes.genre(ag)) }, h('span', null, title))))));
       return;
     }
     seg.style.display = '';
+    const none = h('div', { class: 'empty' }, 'Ничего не найдено');
     if (searchState.scope === 0) {
-      const box = h('div');
-      infiniteTracks(box, searchState, 'Поиск: ' + searchState.text);
-      put(results, searchState.tracks.length ? box : h('div', { class: 'empty' }, 'Ничего не найдено'));
+      put(results, searchState.tracks.length ? trackList(searchState.tracks, 'Поиск: ' + searchState.text) : none);
     } else if (searchState.scope === 1) {
       put(results, searchState.users.length ? h('div', null, searchState.users.map((u) =>
         h('button', { class: 'list-row', onclick: () => nav.go(routes.artist(u.key, u.name)) },
-          art(u.avatar ? u.avatar.replace('-large.', '-t300x300.') : null, 52, 26),
+          art(u.avatar, 52, 26),
           h('div', { class: 'meta' }, h('div', { class: 't' }, u.name),
-            h('div', { class: 's' }, [u.city, u.followers != null ? plural(u.followers, 'подписчик', 'подписчика', 'подписчиков') : null].filter(Boolean).join(' · ')))))) : h('div', { class: 'empty' }, 'Ничего не найдено'));
+            h('div', { class: 's' }, [u.city, u.followers != null ? plural(u.followers, 'подписчик', 'подписчика', 'подписчиков') : null].filter(Boolean).join(' · ')))))) : none);
     } else {
-      put(results, searchState.playlists.length ? h('div', null, searchState.playlists.map((p) =>
-        h('button', { class: 'list-row', onclick: () => nav.go(routes.scPlaylist(p.key, p.name)) },
-          art(p.artwork, 52),
-          h('div', { class: 'meta' }, h('div', { class: 't' }, p.name),
-            h('div', { class: 's' }, [p.userName, p.trackCount != null ? plural(p.trackCount, 'трек', 'трека', 'треков') : null].filter(Boolean).join(' · ')))))) : h('div', { class: 'empty' }, 'Ничего не найдено'));
+      put(results, searchState.playlists.length ? h('div', null, searchState.playlists.map(playlistRow)) : none);
     }
   };
 
@@ -163,16 +151,15 @@ export function SearchView() {
     put(results, loading());
     try {
       if (searchState.scope === 0) {
-        const page = await api.searchTracks(q, null, 40);
+        const tracks = await catalog.searchTracks(q);
         if (my !== seq) return;
-        searchState.tracks = page.tracks;
-        searchState.next = page.next;
+        searchState.tracks = tracks;
       } else if (searchState.scope === 1) {
-        const users = await api.searchUsers(q);
+        const users = await catalog.searchUsers(q);
         if (my !== seq) return;
         searchState.users = users;
       } else {
-        const pls = await api.searchPlaylists(q);
+        const pls = await catalog.searchPlaylists(q);
         if (my !== seq) return;
         searchState.playlists = pls;
       }
@@ -200,12 +187,11 @@ export function SearchView() {
 
 export function LibraryView() {
   const root = h('div');
-  let scPlaylists = [];
   const render = () => {
-    put(root, 
+    put(root,
       largeTitle('Медиатека', [h('button', { class: 'icon-btn', 'aria-label': 'Настройки', onclick: () => nav.go('#/settings') }, icon('gear'))]),
       libRow('heartFill', 0.95, 'Мне нравится', plural(library.likes.length, 'трек', 'трека', 'треков'), '#/likes'),
-      libRow('download', 0.38, 'Офлайн — мои файлы', plural(library.localFiles.length, 'файл', 'файла', 'файлов'), '#/local'),
+      libRow('download', 0.38, 'Офлайн', plural(library.localFiles.length, 'трек', 'трека', 'треков'), '#/local'),
       libRow('clock', 0.58, 'История', 'Недавно прослушанное', '#/history'),
       libRow('chart', 0.75, 'Твой вкус', 'Жанры, исполнители, статистика', '#/taste'),
       h('div', { class: 'section' }, sectionHead('Мои плейлисты'),
@@ -216,17 +202,11 @@ export function LibraryView() {
           mosaic(p.tracks, Genre.hue(p.name), 'note', 56, 8),
           h('div', { class: 'meta' }, h('div', { class: 't' }, p.name), h('div', { class: 's' }, plural(p.tracks.length, 'трек', 'трека', 'треков'))),
           icon('chev', 'chev')))),
-      scPlaylists.length ? h('div', { class: 'section' }, sectionHead('Плейлисты SoundCloud'),
-        scPlaylists.map((p) => h('button', { class: 'list-row', onclick: () => nav.go(routes.scPlaylist(p.key, p.name)) },
-          art(p.artwork, 56),
-          h('div', { class: 'meta' }, h('div', { class: 't' }, p.name), h('div', { class: 's' }, p.trackCount != null ? plural(p.trackCount, 'трек', 'трека', 'треков') : '')),
-          icon('chev', 'chev')))) : null,
     );
   };
   render();
   const offs = [bus.on('playlists', render), bus.on('likes', render), bus.on('local', render)];
   root.cleanup = () => offs.forEach((f) => f());
-  api.myPlaylists().then((l) => { scPlaylists = l; render(); }).catch(() => {});
   return root;
 }
 
@@ -237,8 +217,6 @@ function libRow(ic, hue, title, sub, hash) {
     icon('chev', 'chev'));
 }
 
-// ---------- Collections ----------
-
 export function LikesView() {
   const root = h('div');
   let filter = '';
@@ -247,20 +225,16 @@ export function LikesView() {
     const q = filter.trim().toLowerCase();
     const shown = q ? library.likes.filter((t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)) : library.likes;
     put(list, 
-      library.likes.length ? trackList(shown, 'Мне нравится') : h('div', { class: 'empty' }, 'Ставь ♡ трекам — они появятся здесь и в твоём аккаунте SoundCloud.'));
+      library.likes.length ? trackList(shown, 'Мне нравится') : h('div', { class: 'empty' }, 'Ставь ♡ трекам — они появятся здесь. На их основе Drift подбирает миксы и рекомендации.'));
   };
   const input = h('input', { class: 'input', type: 'search', placeholder: 'Найти в любимых', oninput: (e) => { filter = e.target.value; renderList(); } });
   const render = () => {
     put(root, 
-      topbar('Мне нравится', [h('button', { class: 'icon-btn', 'aria-label': 'Обновить', onclick: sync }, icon('repeat'))]),
+      topbar('Мне нравится'),
       collectionHead({ title: 'Мне нравится', tracks: library.likes, hue: 0.95, glyph: 'heartFill' }),
       h('div', { style: { padding: '6px 16px' } }, input),
       list);
     renderList();
-  };
-  const sync = async () => {
-    toast('Синхронизирую лайки…');
-    try { await library.syncLikes(); engine.rebuildProfile(); toast('Готово'); } catch (e) { toast(e.message); }
   };
   render();
   root.cleanup = bus.on('likes', render);
@@ -313,78 +287,57 @@ export function MoodView(id) {
   return root;
 }
 
+
 export function GenreView(genre) {
-  const title = GENRES.find(([, q]) => q === genre)?.[0] || Genre.display(genre);
+  const row = GENRES.find((g) => g[1] === genre) || [Genre.display(genre), genre, genre.toLowerCase()];
+  const title = row[0];
   const root = h('div');
-  const state = { tracks: [], next: null };
-  const list = h('div', null, loading());
   const head = h('div');
+  const list = h('div');
   root.append(topbar(title), head, list);
-  head.append(collectionHead({ title, subtitle: 'Популярное в жанре', tracks: [], hue: Genre.hue(genre) }));
-  api.searchTracks(genre, genre, 50).then((page) => {
-    state.tracks = page.tracks.sort((a, b) => (b.playbackCount || 0) - (a.playbackCount || 0));
-    state.next = page.next;
-    put(head, collectionHead({ title, subtitle: 'Популярное в жанре', tracks: state.tracks, hue: Genre.hue(genre) }));
-    infiniteTracks(list, state, title);
-  }).catch((e) => put(list, banner(e.message)));
+  put(head, collectionHead({ title, subtitle: 'Популярное в жанре', tracks: [], hue: Genre.hue(genre) }));
+  asyncTracks(list, catalog.trending(row, 'month'), title, (tracks) =>
+    put(head, collectionHead({ title, subtitle: 'Популярное в жанре', tracks, hue: Genre.hue(genre), onSave: savePlaylistAction(title, tracks) })));
   return root;
 }
 
 export function ArtistView(key, name) {
   const root = h('div');
-  const state = { tracks: [], next: null };
+  let tracks = [];
   let user = null;
   const head = h('div');
-  const list = h('div', null, loading());
+  const list = h('div');
   const renderHead = () => {
     const display = user?.name || name;
     put(head, h('div', { class: 'collection-head' },
-      art(user?.avatar ? user.avatar.replace('-large.', '-t500x500.') : null, 150, 75),
+      art(user?.avatar, 150, 75),
       h('h2', null, display),
       user?.followers != null ? h('div', { class: 'sub' }, plural(user.followers, 'подписчик', 'подписчика', 'подписчиков')) : null,
       h('div', { class: 'btn-row' },
-        h('button', { class: 'btn primary', disabled: !state.tracks.length, onclick: () => player.play(state.tracks, 0, display, false) }, icon('play'), 'Слушать'),
-        h('button', { class: 'btn', disabled: !state.tracks.length, onclick: async () => {
-          const seed = state.tracks[0];
+        h('button', { class: 'btn primary', disabled: !tracks.length, onclick: () => player.play(tracks, 0, display, false) }, icon('play'), 'Слушать'),
+        h('button', { class: 'btn', disabled: !tracks.length, onclick: async () => {
           toast('Собираю радио…');
-          const similar = await engine.radio(seed);
-          player.play([seed, ...similar], 0, 'Радио: ' + display, false);
+          const similar = await engine.radio(tracks[0]);
+          player.play([tracks[0], ...similar], 0, 'Радио: ' + display, false);
         } }, icon('radio'), 'Радио')),
       user?.description ? h('div', { class: 'info', style: { marginTop: '12px', maxHeight: '5.2em', overflow: 'hidden' } }, user.description) : null,
-      user?.permalink ? h('a', { class: 'text-btn', href: user.permalink, target: '_blank', rel: 'noopener', style: { marginTop: '6px' } }, 'Открыть в SoundCloud') : null));
+      user?.permalink ? h('a', { class: 'text-btn', href: user.permalink, target: '_blank', rel: 'noopener', style: { marginTop: '6px' } }, 'Открыть страницу исполнителя') : null));
   };
   root.append(topbar(name), head, list);
   renderHead();
-  api.user(key).then((u) => { user = u; renderHead(); }).catch(() => {});
-  api.userTracks(key).then((page) => {
-    state.tracks = page.tracks;
-    state.next = page.next;
-    renderHead();
-    infiniteTracks(list, state, name);
-  }).catch((e) => put(list, banner(e.message)));
+  catalog.user(key).then((u) => { user = u; renderHead(); }).catch(() => {});
+  asyncTracks(list, catalog.artistTracks(key), name, (t) => { tracks = t; renderHead(); });
   return root;
 }
 
 export function ScPlaylistView(key, title) {
   const root = h('div');
-  const body = h('div', null, loading());
-  root.append(topbar(title), body);
-  (async () => {
-    try {
-      let page = await api.playlistTracks(key);
-      const all = [...page.tracks];
-      while (all.length < 500 && page.next) {
-        page = await api.nextTracks(page.next);
-        if (!page.tracks.length) break;
-        all.push(...page.tracks);
-      }
-      put(body, 
-        collectionHead({ title, subtitle: 'Плейлист SoundCloud', tracks: all, hue: Genre.hue(title), onSave: savePlaylistAction(title, all) }),
-        trackList(all, title));
-    } catch (e) {
-      put(body, banner(e.message));
-    }
-  })();
+  const head = h('div');
+  const list = h('div');
+  root.append(topbar(title), head, list);
+  put(head, collectionHead({ title, subtitle: 'Плейлист Audius', tracks: [], hue: Genre.hue(title) }));
+  asyncTracks(list, catalog.playlistTracks(key), title, (tracks) =>
+    put(head, collectionHead({ title, subtitle: 'Плейлист Audius', tracks, hue: Genre.hue(title), onSave: savePlaylistAction(title, tracks) })));
   return root;
 }
 
@@ -495,140 +448,56 @@ export function TasteView() {
     p.averageBpm ? h('div', { class: 'hint', style: { marginTop: '20px' } }, `Средний темп твоей музыки — ${Math.round(p.averageBpm)} BPM`) : null,
     h('div', { class: 'card', style: { marginTop: '22px', color: 'var(--muted)', fontSize: '13.5px' } },
       h('div', { style: { color: 'var(--text)', fontWeight: 650, marginBottom: '6px' } }, 'Как работают рекомендации'),
-      'Drift строит профиль вкуса прямо на телефоне: лайки дают самый сильный сигнал, дослушанные треки — средний, пропущенные в первые 30 секунд — отрицательный. Свежие действия весят больше старых. Кандидатов приложение берёт из «похожих треков» SoundCloud для твоих любимых песен и из любимых жанров, а затем ранжирует по совпадению жанров, тегов, исполнителей, темпа и тому, сколько раз трек всплывал у разных источников. Одного исполнителя в подборке не больше двух треков.'));
+      'Drift строит профиль вкуса прямо на телефоне: лайки дают самый сильный сигнал, дослушанные треки — средний, пропущенные в первые 30 секунд — отрицательный. Свежие действия весят больше старых. Кандидатов приложение берёт из треков, похожих на твои любимые (тот же исполнитель, жанр, настроение и теги), и из популярного в любимых жанрах, а затем ранжирует по совпадению жанров, тегов, настроения, исполнителей и тому, сколько раз трек всплывал у разных источников. Одного исполнителя в подборке не больше двух треков.'));
 }
 
 // ---------- Settings & onboarding ----------
 
-function credentialsForm(onSaved) {
-  const id = h('input', { class: 'input', value: settings.clientId, placeholder: 'Client ID', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
-  const secret = h('input', { class: 'input', type: 'password', value: settings.clientSecret, placeholder: 'Client Secret', autocomplete: 'off' });
-  const proxy = h('input', { class: 'input', value: settings.proxy, placeholder: 'https://drift-proxy.твой-логин.workers.dev', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
-  const redirect = auth.redirectUri();
-  return h('div', { class: 'steps' },
-    h('div', { style: { fontWeight: 700, fontSize: '17px' } }, 'Ключ SoundCloud API'),
-    h('div', { class: 'step' }, h('b', null, '1'), h('span', null, 'Открой soundcloud.com/you/apps и зарегистрируй приложение (или открой уже созданное).')),
-    h('div', { class: 'step' }, h('b', null, '2'), h('span', null, 'В поле Redirect URI укажи адрес этой страницы:')),
-    h('div', { class: 'copy-box' }, h('span', { class: 'mono' }, redirect),
-      h('button', { class: 'text-btn', onclick: async () => { await copyText(redirect); toast('Скопировано'); } }, 'Копировать')),
-    h('div', { class: 'step' }, h('b', null, '3'), h('span', null, 'Вставь Client ID и Client Secret:')),
-    id, secret,
-    h('details', null, h('summary', null, 'Прокси (если вход или поиск не работают)'),
-      h('div', { class: 'field', style: { marginTop: '10px' } },
-        h('label', null, 'Адрес своего Cloudflare Worker из README. Оставь пустым, если всё работает.'), proxy)),
-    h('button', { class: 'btn primary block', onclick: () => {
-      const newId = id.value.trim(), newSecret = secret.value.trim();
-      if (!newId || !newSecret) { toast('Нужны Client ID и Client Secret'); return; }
-      if (newId !== settings.clientId || newSecret !== settings.clientSecret) auth.logout();
-      saveSettings({ clientId: newId, clientSecret: newSecret, proxy: proxy.value.trim() });
-      toast('Сохранено');
-      onSaved?.();
-    } }, 'Сохранить'),
-    h('div', { class: 'info', style: { color: 'var(--dim)', fontSize: '12.5px' } }, 'Ключи хранятся только на этом устройстве.'));
-}
 
-export async function startLogin() {
-  try {
-    const url = await auth.authorizeUrl();
-    location.href = url;
-  } catch (e) {
-    toast(e.message);
-  }
-}
-
-/** Accepts "code|state" or a full redirect URL copied from the login window. */
-export async function completeFromPaste(text) {
-  const raw = (text || '').trim();
-  let code, state;
-  if (raw.includes('code=')) {
-    const q = new URLSearchParams(raw.slice(raw.indexOf('?') + 1));
-    code = q.get('code');
-    state = q.get('state');
-  } else if (raw.includes('|')) {
-    [code, state] = raw.split('|');
-  }
-  if (!code || !state) { toast('Не похоже на код входа'); return; }
-  try {
-    await auth.completeLogin(code.trim(), state.trim());
-    toast('Вход выполнен');
-  } catch (e) {
-    toast(e.message);
-  }
-}
-
-export function OnboardingView(error) {
-  const root = h('div', { class: 'onboard' });
-  const render = () => {
-    const paste = h('input', { class: 'input', placeholder: 'Код входа', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
-    put(root, 
-      h('img', { class: 'logo', src: 'icons/icon-192.png', alt: '' }),
-      h('div', null, h('h1', null, 'Drift'), h('p', null, 'Вся музыка SoundCloud, миксы дня, подборки под настроение и тексты песен.')),
-      error ? banner(error) : null,
-      auth.configured ? h('div', { class: 'steps' },
-        h('div', null, 'Ключи сохранены. Осталось войти в свой аккаунт SoundCloud.'),
-        h('button', { class: 'btn primary block', onclick: startLogin }, 'Войти через SoundCloud'),
-        h('details', null, h('summary', null, 'После входа открылось окно с кодом?'),
-          h('div', { class: 'field', style: { marginTop: '10px' } },
-            h('label', null, 'Скопируй код в том окне, закрой его и вставь сюда.'),
-            paste,
-            h('div', { class: 'btn-row', style: { marginTop: '4px' } },
-              h('button', { class: 'btn', onclick: async () => { try { paste.value = await navigator.clipboard.readText(); } catch { toast('Вставь код вручную'); } } }, icon('paste'), 'Из буфера'),
-              h('button', { class: 'btn primary', onclick: () => completeFromPaste(paste.value) }, 'Войти'))))) : null,
-      h('div', { class: 'card', style: { margin: '0' } }, credentialsForm(render)),
-      !isStandalone() ? h('div', { class: 'card', style: { margin: '0', color: 'var(--muted)', fontSize: '14px' } },
-        h('div', { style: { color: 'var(--text)', fontWeight: 650, marginBottom: '6px' } }, 'Установка на iPhone'),
-        'В Safari нажми «Поделиться» → «На экран Домой». Drift откроется как обычное приложение, без адресной строки.') : null,
-    );
-  };
-  render();
-  root.cleanup = bus.on('settings', render);
-  return root;
-}
-
-export function CodeView(code, state) {
-  const value = code + '|' + state;
-  return h('div', { class: 'onboard' },
-    h('img', { class: 'logo', src: 'icons/icon-192.png', alt: '' }),
-    h('div', null, h('h1', null, 'Почти готово'),
-      h('p', null, 'Это окно не видит данные приложения. Скопируй код, закрой окно, вернись в Drift и вставь код на экране входа.')),
-    h('div', { class: 'copy-box' }, h('span', { class: 'mono' }, value.slice(0, 18) + '…')),
-    h('button', { class: 'btn primary block', onclick: async () => { await copyText(value); toast('Код скопирован'); } }, icon('copy'), 'Скопировать код'),
-    h('div', { class: 'info', style: { color: 'var(--dim)', fontSize: '13px' } }, 'Код действует несколько минут.'));
-}
-
-export const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+// ---------- Settings ----------
 
 export function SettingsView() {
   const root = h('div');
+  const audiusKey = h('input', { class: 'input', value: settings.audiusKey, placeholder: 'Необязательно', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
+  const jamendoId = h('input', { class: 'input', value: settings.jamendoId, placeholder: 'Client ID с devportal.jamendo.com', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
   const render = () => {
-    const me = engine.me;
-    put(root, 
+    put(root,
       topbar('Настройки'),
-      me ? h('div', { class: 'list-row', style: { marginTop: '6px' } },
-        art(me.avatar ? me.avatar.replace('-large.', '-t300x300.') : null, 52, 26),
-        h('div', { class: 'meta' }, h('div', { class: 't', style: { fontWeight: 650 } }, me.name),
-          me.followers != null ? h('div', { class: 's' }, plural(me.followers, 'подписчик', 'подписчика', 'подписчиков')) : null)) : null,
-      h('button', { class: 'action danger', onclick: () => confirmSheet('Выйти из аккаунта SoundCloud?', 'Выйти', () => { player.pause(); auth.logout(); }) }, icon('close'), 'Выйти из SoundCloud'),
-      h('div', { class: 'divider' }),
-      h('div', { class: 'setting' },
+      h('div', { class: 'setting', style: { marginTop: '6px' } },
         h('div', { class: 'meta' }, h('div', null, 'Автоплей похожих треков'), h('div', { class: 's' }, 'Когда очередь закончится, музыка продолжится')),
         h('button', { class: 'switch' + (settings.autoplay ? ' on' : ''), 'aria-label': 'Автоплей', onclick: () => { saveSettings({ autoplay: !settings.autoplay }); render(); } })),
       h('button', { class: 'setting', style: { width: '100%', textAlign: 'left' }, onclick: sleepSheet },
         h('div', { class: 'meta' }, 'Таймер сна'),
         h('span', { style: { color: 'var(--muted)' } }, player.sleepEnd ? 'до ' + new Date(player.sleepEnd).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : 'Выкл')),
       h('div', { class: 'divider' }),
+
+      h('div', { class: 'card', style: { marginTop: '12px' } },
+        h('div', { class: 'steps' },
+          h('div', { style: { fontWeight: 700, fontSize: '17px' } }, 'Источники музыки'),
+          h('div', { style: { color: 'var(--muted)', fontSize: '14px' } },
+            'Audius работает сразу, без регистрации. Jamendo добавляет музыку под свободными лицензиями и скачивание для офлайна — там, где автор это разрешил.'),
+          h('div', { class: 'field' },
+            h('label', null, jamendoEnabled() ? 'Jamendo подключён ✓' : 'Jamendo: бесплатно зарегистрируйся на devportal.jamendo.com, создай приложение и вставь его Client ID'),
+            jamendoId),
+          h('details', null, h('summary', null, 'Ключ Audius API (если попросит)'),
+            h('div', { class: 'field', style: { marginTop: '10px' } },
+              h('label', null, 'Бесплатный ключ: api.audius.co/plans. Обычно не нужен.'), audiusKey)),
+          h('button', { class: 'btn primary block', onclick: () => {
+            saveSettings({ jamendoId: jamendoId.value.trim(), audiusKey: audiusKey.value.trim() });
+            toast('Сохранено');
+            engine.refresh(true);
+            render();
+          } }, 'Сохранить'))),
+
+      h('div', { class: 'divider', style: { marginTop: '16px' } }),
       h('button', { class: 'action', onclick: () => confirmSheet('Очистить историю прослушиваний?', 'Очистить', () => { library.clearHistory(); engine.rebuildProfile(); toast('История очищена'); }) }, icon('clock'), 'Очистить историю'),
       h('button', { class: 'action', onclick: async () => { await clearLyricsCache(); toast('Кэш текстов очищен'); } }, icon('quote'), 'Очистить кэш текстов'),
-      h('div', { class: 'hint', style: { margin: '4px 0 12px' } }, 'История используется для рекомендаций: дослушанные треки усиливают вкус, пропущенные — ослабляют.'),
-      h('div', { class: 'card' }, credentialsForm()),
-      h('div', { class: 'hint', style: { marginTop: '18px', fontSize: '12.5px' } },
-        'Музыка и данные о треках предоставлены SoundCloud. Каждый трек принадлежит его автору — ссылка на оригинал есть в меню трека. Тексты песен — LRCLIB.'),
+      h('div', { class: 'hint', style: { margin: '4px 0 12px' } }, 'Лайки, плейлисты и история хранятся только на этом устройстве и используются для рекомендаций.'),
+      h('div', { class: 'hint', style: { marginTop: '10px', fontSize: '12.5px' } },
+        'Музыка — Audius и Jamendo. Каждый трек принадлежит его автору: ссылка на оригинал есть в меню трека. Тексты песен — LRCLIB.'),
     );
   };
   render();
-  const offs = [bus.on('player', () => {}), bus.on('engine', render)];
-  root.cleanup = () => offs.forEach((f) => f());
+  root.cleanup = bus.on('engine', () => {});
   return root;
 }
-
-export { formatTime };
