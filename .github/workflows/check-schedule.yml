@@ -7,42 +7,91 @@ on:
   schedule:
     - cron: '50 5,6 * * 1-6'
 permissions: {}
+concurrency: school-schedule
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 8
     steps:
-      - name: Check public posts
-        env:
-          CHANNEL: n7platina
+      - name: Install local OCR
         run: |
-          python3 - <<'PY'
-          import datetime as dt, os, re, urllib.request, urllib.error
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends tesseract-ocr-eng tesseract-ocr-rus python3-pil python3-scipy
+      - name: Read today's public timetable
+        id: read
+        run: |
+          export OMP_THREAD_LIMIT=1
+          /usr/bin/python3 - <<'PY'
+          import os,re,datetime as dt,urllib.request,html,io
           from zoneinfo import ZoneInfo
-          channel = os.environ['CHANNEL'].strip().removeprefix('https://t.me/').strip('/').lstrip('@')
-          if not re.fullmatch('[a-zA-Z0-9_]{5,32}', channel):
-              raise SystemExit('Set SCHEDULE_CHANNEL to the public channel username')
-          try:
-              with urllib.request.urlopen('https://t.me/s/' + channel, timeout=25) as r:
-                  html = r.read(4000000).decode('utf-8','replace')
-          except urllib.error.HTTPError as e:
-              raise SystemExit('Telegram HTTP ' + str(e.code))
-          except OSError:
-              raise SystemExit('Telegram connection failed')
-          posts = re.split(r'data-post="' + re.escape(channel) + r'/[0-9]+"', html, flags=re.I)[1:]
-          msk = ZoneInfo('Europe/Moscow')
-          today = dt.datetime.now(msk).date()
-          dates = []
+          from PIL import Image,ImageOps
+          today=dt.datetime.now(ZoneInfo('Europe/Moscow')).date()
+          def fetch(url):
+           with urllib.request.urlopen(url,timeout=25) as r:
+            return r.read(10000000)
+          page=fetch('https://t.me/s/n7platina').decode('utf8','replace')
+          posts=re.split(r'data-post="n7platina/\d+"',page)[1:]
+          if not posts: raise ValueError('Feed unavailable')
+          photos=[]
           for post in posts:
-              match = re.search(r'<time[^>]+datetime="([^"]+)"',post)
-              if match:
-                  day = dt.datetime.fromisoformat(match[1]).astimezone(msk).date()
-                  dates.append(day)
-                  if day == today:
-                      print('Post today. Photos:',post.count('tgme_widget_message_photo_wrap'), 'Document:', 'tgme_widget_message_document_wrap' in post)
-          if not dates:
-              raise SystemExit('No dated posts accessible')
-          print('Latest post:',max(dates),'Posts today:',dates.count(today))
-          if today not in dates:
-              print('::warning::No posts dated today yet')
+           stamp=re.search(r'<time[^>]+datetime="([^"]+)"',post)
+           if stamp and dt.datetime.fromisoformat(stamp[1]).astimezone(ZoneInfo('Europe/Moscow')).date()==today:
+            photos.extend(re.findall(r"""tgme_widget_message_photo_wrap[^>]*?url\(['"]?(https://cdn[0-9]*\.cdn-telegram\.org/[^'")\s]+)""",html.unescape(post)))
+          print('Photos today:',len(photos))
+          if not photos:
+           if any('tgme_widget_message_photo_wrap' in p and str(today) in p for p in posts):raise ValueError('Unknown image link')
+           print('::warning::No photo for today yet')
+           raise SystemExit()
+          if len(photos)!=1: raise ValueError('Multiple photos, manual review needed')
+          pic=Image.open(io.BytesIO(fetch(photos[0])))
+          print('Size',pic.size)
+          if pic.width*pic.height>25000000:raise ValueError('Image too large')
+          ImageOps.exif_transpose(pic).convert('RGB').save('table.png')
+          PY
+          test -f table.png || exit 0
+          /usr/bin/python3 - table.png <<'PY'
+          from PIL import Image,ImageOps,ImageFilter
+          import numpy as np, scipy.ndimage as nd, subprocess,re,sys
+          im=Image.open(sys.argv[1]).convert('RGB')
+          im=im.resize((2048,round(im.height*2048/im.width)))
+          r,g,b=np.asarray(im,dtype=float).transpose(2,0,1)
+          mask=(b-r>52)&(g<132)&(r<110)
+          mask[:,:730]=False
+          mask[:,1320:]=False
+          labels,n=nd.label(nd.binary_opening(mask,np.ones((4,12))))
+          boxes=[]
+          for y,x in nd.find_objects(labels):
+           if 46<x.stop-x.start<120 and 29<y.stop-y.start<95:
+            boxes.append((x.start,y.start,x.stop,y.stop))
+          print("Rows",len(boxes))
+          def ocr(a,lang='eng',mode=7,threshold=0):
+           a=Image.fromarray(np.uint8(a))
+           a=a.resize((a.width*4,a.height*4),Image.Resampling.BICUBIC)
+           if threshold:a=a.point(lambda p:255 if p>threshold else 0)
+           a=ImageOps.expand(a,25,255)
+           return subprocess.check_output(['tesseract','stdin','stdout','-l',lang,'--psm',str(mode)],input=f'P5\n{a.width} {a.height}\n255\n'.encode()+a.tobytes(),stderr=subprocess.DEVNULL).decode().strip()
+          def label(box):
+           x,y,u,v=box
+           return ocr(255-g[y+4:v-4,x+4:u-4],threshold=119)
+          for i,box in enumerate(boxes):
+           if .47*len(boxes)<=i<=.79*len(boxes):
+            name=label(box)
+            print(i,name)
+            if name=='10-5':break
+          else:raise ValueError('Class not identified')
+          x,y,u,v=box
+          w=np.median([c-a for a,_,c,_ in boxes])
+          top=min(z[1] for z in boxes)
+          print('header',ocr(255-g[max(0,top-int(w*1.14)):top-int(w*.42),max(0,x-int(w*3)):x+int(w*3)],'rus',7,119))
+          grid=g[y+10:v-10]
+          score=np.mean(grid,axis=0)
+          edges=[u]
+          for j in range(1,8):
+           pred=u+w*(1.43+(j-1)*1.31)
+           a,b2=int(pred-w*.32),int(pred+w*.32)
+           edges.append(a+int(np.argmin(score[a:b2])))
+          print(edges)
+          for a,c in zip(edges,edges[1:]):
+           cell=g[y+5:v-5,a+5:c-5]
+           print([ocr(cell,'rus',6,t) for t in (125,135,145)])
           PY
