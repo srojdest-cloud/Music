@@ -36,7 +36,12 @@ jobs:
           for post in posts:
            stamp=re.search(r'<time[^>]+datetime="([^"]+)"',post)
            if stamp and dt.datetime.fromisoformat(stamp[1]).astimezone(ZoneInfo('Europe/Moscow')).date()==today:
-            photos.extend(re.findall(r"""tgme_widget_message_photo_wrap[^>]*?url\(['"]?(https://cdn[0-9]*\.cdn-telegram\.org/[^'")\s]+)""",html.unescape(post)))
+            import urllib.parse
+            for url in re.findall(r"""url\(\s*['"]?(https://[^'")\s]+)""",html.unescape(post.split('tgme_widget_message_footer')[0])):
+             parsed=urllib.parse.urlsplit(url)
+             print('Image host',parsed.hostname)
+             if parsed.path.startswith('/file/') and re.fullmatch(r'cdn[0-9]*\.(?:cdn-telegram\.org|telesco\.pe|telegram-cdn\.org)',parsed.netloc):
+              photos.append(url)
           print('Photos today:',len(photos))
           if not photos:
            if any('tgme_widget_message_photo_wrap' in p and str(today) in p for p in posts):raise ValueError('Unknown image link')
