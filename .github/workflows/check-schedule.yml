@@ -32,10 +32,10 @@ jobs:
            with urllib.request.urlopen(url,timeout=25) as r:
             return r.read(10000000)
           page=fetch('https://t.me/s/n7platina').decode('utf8','replace')
-          posts=re.split(r'data-post="n7platina/\d+"',page)[1:]
+          posts=re.findall(r'data-post="n7platina/(\d+)"(.*?)(?=data-post="n7platina/|\Z)',page,re.S)
           if not posts: raise ValueError('Feed unavailable')
           photos=[]
-          for post in posts:
+          for number,post in posts:
            stamp=re.search(r'<time[^>]+datetime="([^"]+)"',post)
            if stamp and dt.datetime.fromisoformat(stamp[1]).astimezone(ZoneInfo('Europe/Moscow')).date()==today:
             import urllib.parse
@@ -44,13 +44,24 @@ jobs:
              print('Image host',parsed.hostname)
              if parsed.path.startswith('/file/') and re.fullmatch(r'cdn[0-9]*\.(?:cdn-telegram\.org|telesco\.pe|telegram-cdn\.org)',parsed.netloc):
               photos.append(url)
+              number_for_photo=number
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary:print('[Открыть оригинал расписания в Telegram](https://t.me/n7platina/'+number+')',file=summary)
           print('Photos today:',len(photos))
           if not photos:
-           if any('tgme_widget_message_photo_wrap' in p and str(today) in p for p in posts):raise ValueError('Unknown image link')
+           if any('tgme_widget_message_photo_wrap' in p and str(today) in p for _,p in posts):raise ValueError('Unknown image link')
            print('::warning::No photo for today yet')
            raise SystemExit()
           if len(photos)!=1: raise ValueError('Multiple photos, manual review needed')
           pic=Image.open(io.BytesIO(fetch(photos[0])))
+          if pic.width<1500:
+           try:
+            embed=html.unescape(fetch('https://t.me/n7platina/'+number_for_photo+'?embed=1&mode=tme').decode('utf8','replace'))
+            for link in re.findall(r"""tgme_widget_message_photo_wrap[^>]*?url\(['"]?(https://cdn[0-9]*\.(?:cdn-telegram\.org|telesco\.pe|telegram-cdn\.org)/file/[^'")\s]+)""",embed)[:1]:
+             if link!=photos[0]:
+              other=Image.open(io.BytesIO(fetch(link)))
+              if other.width>pic.width:pic=other
+           except (OSError,ValueError):
+            print('No alternate preview')
           print('Size',pic.size)
           if pic.width*pic.height>25000000:raise ValueError('Image too large')
           ImageOps.exif_transpose(pic).convert('RGB').save('table.png')
@@ -89,7 +100,7 @@ jobs:
           x,y,u,v=box
           w=np.median([c-a for a,_,c,_ in boxes])
           top=min(z[1] for z in boxes)
-          header=ocr(255-g[max(0,top-int(w*1.14)):top-int(w*.42),max(0,x-int(w*3)):x+int(w*3)],'rus',7,119)
+          heading=255-g[max(0,top-int(w*1.14)):top-int(w*.42),max(0,x-int(w*3)):x+int(w*3)]
           grid=g[y+10:v-10]
           score=np.mean(grid,axis=0)
           edges=[u]
@@ -104,8 +115,13 @@ jobs:
           today=dt.datetime.now(ZoneInfo('Europe/Moscow')).date()
           def norm(s):return re.sub('[^а-я0-9]','',s.lower().replace('ё','е'))
           month='января февраля марта апреля мая июня июля августа сентября октября ноября декабря'.split()[today.month-1]
-          print("Date heading",repr(header))
-          if not re.search(r'(?<!\d)0?'+str(today.day)+month,norm(header)):raise ValueError('Wrong or unreadable date')
+          headers=[ocr(heading,'rus',7,t) for t in (119,95,140,0)]
+          print('Headings',headers)
+          verified=any(re.search(r'(?<!\d)0?'+str(today.day)+month,norm(h)) for h in headers)
+          if not verified and any(norm(h).endswith(month) for h in headers):
+           digits=[ocr(heading,'eng',7,t) for t in (119,95,140)]
+           verified=sum(re.findall(r'\d+',h)==[str(today.day)] for h in digits)>=2
+          if not verified:raise ValueError('Wrong or unreadable date')
           subjects={
            'география':'География','физика':'Физика','руссязык':'Русский язык','русскийязык':'Русский язык',
            'литерат':'Литература','литература':'Литература','обществозн':'Обществознание','физра':'Физкультура',
@@ -146,14 +162,18 @@ jobs:
             continue
            if ended:raise ValueError('Gap in schedule')
            votes=Counter()
-           for t in (125,135,145,115,105):
-            raw=ocr(cell,"rus",6,t)
+           for t in (125,135,145,115,0):
+            adjusted=cell if t>0 else np.clip(185+(cell-np.median(cell))*1.6,0,255)
+            raw=ocr(adjusted,"rus",6,max(t,0))
             val=parse(raw)
             if not val:print("Unclear",repr(raw))
             if val:votes[val]+=1
            print('Votes',votes)
-           if not votes or votes.most_common()[0][1]<3:raise ValueError('Check lesson '+str(len(lessons)+1))
+           if not votes or votes.most_common()[0][1]<3:
+            lessons.append(None)
+            continue
            lessons.append(votes.most_common()[0][0])
+          if None in lessons:raise ValueError("Unreadable lesson, check original photo")
           if not 5<=len(lessons)<=7:raise ValueError('Unexpected length')
           if str(today)=='2026-12-22' and lessons!=[('География','18'),('Физика','4'),('Русский язык','15'),('Литература','15'),('Обществознание','55'),('Физкультура','БСЗ'),('Геометрия','36')]:raise ValueError('Mismatch against verified sample')
           payload=json.dumps(dict(date=str(today),lessons=lessons),ensure_ascii=False)
