@@ -1,0 +1,48 @@
+name: Check schedule feed
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-schedule.yml']
+  schedule:
+    - cron: '50 5,6 * * 1-6'
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check public posts
+        env:
+          CHANNEL: n7platina
+        run: |
+          python3 - <<'PY'
+          import datetime as dt, os, re, urllib.request, urllib.error
+          from zoneinfo import ZoneInfo
+          channel = os.environ['CHANNEL'].strip().removeprefix('https://t.me/').strip('/').lstrip('@')
+          if not re.fullmatch('[a-zA-Z0-9_]{5,32}', channel):
+              raise SystemExit('Set SCHEDULE_CHANNEL to the public channel username')
+          try:
+              with urllib.request.urlopen('https://t.me/s/' + channel, timeout=25) as r:
+                  html = r.read(4000000).decode('utf-8','replace')
+          except urllib.error.HTTPError as e:
+              raise SystemExit('Telegram HTTP ' + str(e.code))
+          except OSError:
+              raise SystemExit('Telegram connection failed')
+          posts = re.split(r'data-post="' + re.escape(channel) + r'/[0-9]+"', html, flags=re.I)[1:]
+          msk = ZoneInfo('Europe/Moscow')
+          today = dt.datetime.now(msk).date()
+          dates = []
+          for post in posts:
+              match = re.search(r'<time[^>]+datetime="([^"]+)"',post)
+              if match:
+                  day = dt.datetime.fromisoformat(match[1]).astimezone(msk).date()
+                  dates.append(day)
+                  if day == today:
+                      print('Post today. Photos:',post.count('tgme_widget_message_photo_wrap'), 'Document:', 'tgme_widget_message_document_wrap' in post)
+          if not dates:
+              raise SystemExit('No dated posts accessible')
+          print('Latest post:',max(dates),'Posts today:',dates.count(today))
+          if today not in dates:
+              print('::warning::No posts dated today yet')
+          PY
