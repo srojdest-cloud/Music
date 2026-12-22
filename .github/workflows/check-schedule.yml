@@ -15,18 +15,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - name: Install local OCR
+      - name: Locate the post and check the photo resolution
+        id: feed
         run: |
-          sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=1 -o Acquire::https::Timeout=15 update -qq
-          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus python3-pil python3-scipy
-      - name: Read today's public timetable
-        id: read
-        run: |
-          export OMP_THREAD_LIMIT=1
           /usr/bin/python3 - <<'PY'
           import os,re,datetime as dt,urllib.request,html,io
           from zoneinfo import ZoneInfo
-          from PIL import Image,ImageOps
+          import struct
           today=dt.datetime.now(ZoneInfo('Europe/Moscow')).date()
           def fetch(url):
            with urllib.request.urlopen(url,timeout=25) as r:
@@ -52,22 +47,44 @@ jobs:
            print('::warning::No photo for today yet')
            raise SystemExit()
           if len(photos)!=1: raise ValueError('Multiple photos, manual review needed')
-          pic=Image.open(io.BytesIO(fetch(photos[0])))
-          if pic.width<1500:
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('post='+number_for_photo,file=f)
+          def width(data):
+           if data.startswith(b'\x89PNG'):return int.from_bytes(data[16:20],'big')
+           if not data.startswith(b'\xff\xd8'):return 0
+           i=2
+           while i+9<len(data) and data[i]==255:
+            marker=data[i+1]
+            if marker in (192,193,194):return int.from_bytes(data[i+7:i+9],'big')
+            if marker==218:break
+            i+=2+int.from_bytes(data[i+2:i+4],'big')
+           return 0
+          pic=fetch(photos[0])
+          if width(pic)<1400:
            try:
             embed=html.unescape(fetch('https://t.me/n7platina/'+number_for_photo+'?embed=1&mode=tme').decode('utf8','replace'))
             for link in re.findall(r"""tgme_widget_message_photo_wrap[^>]*?url\(['"]?(https://cdn[0-9]*\.(?:cdn-telegram\.org|telesco\.pe|telegram-cdn\.org)/file/[^'")\s]+)""",embed)[:1]:
              if link!=photos[0]:
-              other=Image.open(io.BytesIO(fetch(link)))
-              if other.width>pic.width:pic=other
+              other=fetch(link)
+              if width(other)>width(pic):pic=other
            except (OSError,ValueError):
             print('No alternate preview')
-          print('Size',pic.size)
-          with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('post='+number_for_photo,file=f)
-          if pic.width*pic.height>25000000:raise ValueError('Image too large')
-          ImageOps.exif_transpose(pic).convert('RGB').save('table.png')
+          print('Photo width',width(pic))
+          if width(pic)<1400:
+           print('::warning::Low resolution. Use the source link to verify rooms.')
+          else:
+           with open('table.png','wb') as out:out.write(pic)
+           with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('full=yes',file=f)
           PY
-          test -f table.png || exit 0
+      - name: Install OCR only for readable images
+        if: steps.feed.outputs.full == 'yes'
+        run: |
+          sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=1 -o Acquire::https::Timeout=15 update -qq
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus python3-pil python3-scipy
+      - name: Read today's public timetable
+        if: steps.feed.outputs.full == 'yes'
+        id: read
+        run: |
+          export OMP_THREAD_LIMIT=1
           /usr/bin/python3 - table.png <<'PY'
           from PIL import Image,ImageOps,ImageFilter
           import numpy as np, scipy.ndimage as nd, subprocess,re,sys
@@ -184,7 +201,7 @@ jobs:
           PY
     outputs:
       payload: ${{ steps.read.outputs.payload }}
-      post: ${{ steps.read.outputs.post }}
+      post: ${{ steps.feed.outputs.post }}
   publish:
     needs: check
     if: always() && !cancelled() && needs.check.outputs.post != '' && github.ref == 'refs/heads/main'
