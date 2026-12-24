@@ -29,6 +29,7 @@ jobs:
           page=fetch('https://t.me/s/n7platina').decode('utf8','replace')
           posts=re.findall(r'data-post="n7platina/(\d+)"(.*?)(?=data-post="n7platina/|\Z)',page,re.S)
           if not posts: raise ValueError('Feed unavailable')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('stamp='+dt.datetime.now(ZoneInfo('Europe/Moscow')).isoformat(timespec='minutes'),file=f)
           photos=[]
           for number,post in posts:
            stamp=re.search(r'<time[^>]+datetime="([^"]+)"',post)
@@ -46,7 +47,10 @@ jobs:
            if any('tgme_widget_message_photo_wrap' in p and str(today) in p for _,p in posts):raise ValueError('Unknown image link')
            print('::warning::No photo for today yet')
            raise SystemExit()
-          if len(photos)!=1: raise ValueError('Multiple photos, manual review needed')
+          if len(photos)!=1:
+           with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('post='+number_for_photo,file=f)
+           print('::warning::Multiple photos, check channel manually')
+           raise SystemExit()
           with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('post='+number_for_photo,file=f)
           def width(data):
            if data.startswith(b'\x89PNG'):return int.from_bytes(data[16:20],'big')
@@ -202,9 +206,10 @@ jobs:
     outputs:
       payload: ${{ steps.read.outputs.payload }}
       post: ${{ steps.feed.outputs.post }}
+      stamp: ${{ steps.feed.outputs.stamp }}
   publish:
     needs: check
-    if: always() && !cancelled() && needs.check.outputs.post != '' && github.ref == 'refs/heads/main'
+    if: always() && !cancelled() && needs.check.outputs.stamp != '' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -213,6 +218,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           POST: ${{ needs.check.outputs.post }}
+          STAMP: ${{ needs.check.outputs.stamp }}
+          RESULT: ${{ needs.check.result }}
           PAYLOAD: ${{ needs.check.outputs.payload }}
         run: |
           python3 - <<'PY'
@@ -220,7 +227,9 @@ jobs:
           from zoneinfo import ZoneInfo
           today=str(dt.datetime.now(ZoneInfo('Europe/Moscow')).date())
           post=os.environ['POST']
-          if not post.isdecimal():raise ValueError('Invalid post id')
+          stamp=os.environ['STAMP']
+          if stamp[:10]!=today:raise ValueError('Day changed')
+          if post and not post.isdecimal():raise ValueError('Invalid post id')
           root='https://api.github.com/repos/srojdest-cloud/Music/contents/'
           headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Content-Type':'application/json'}
           def request(url,body=None):
@@ -250,5 +259,8 @@ jobs:
               if data['date']!=today or not 1<=len(data['lessons'])<=7:
                   raise ValueError('Invalid day')
               publish('today.json',data)
-          publish('post.json',dict(date=today,post=post))
+          state='error' if os.environ['RESULT']!='success' else 'ready' if payload else 'review' if post else 'empty'
+          if post:publish('post.json',dict(date=today,post=post))
+          publish('check.json',dict(date=today,checkedAt=stamp,status=state,post=post))
           PY
+
